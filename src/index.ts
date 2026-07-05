@@ -14,6 +14,6 @@ app.get("/", (req: Request, res: Response) => {
 // kafka setup
 await startKafka();
 
-app.listen(process.env.PORT, () => {
+app.listen(process.env.FARE_SERVICE_PORT, () => {
     console.log("Fare service is running!");
 });
