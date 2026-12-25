@@ -1,6 +1,6 @@
 import express, { Request, Response } from "express";
 import dotenv from "dotenv";
-import startKafka from "./kafka/index.kafka.js";
+import handleCalculateFare from "./controllers/calculateFare.controller.js";
 
 const app = express();
 dotenv.config();
@@ -11,9 +11,9 @@ app.get("/", (req: Request, res: Response) => {
     res.send("Fare service is running!");
 });
 
-// kafka setup
-await startKafka();
+// internal route, called by user-service
+app.post("/calculate-fare", handleCalculateFare);
 
-app.listen(process.env.FARE_SERVICE_PORT, () => {
+app.listen(Number(process.env.FARE_SERVICE_PORT) || 4004, () => {
     console.log("Fare service is running!");
 });
