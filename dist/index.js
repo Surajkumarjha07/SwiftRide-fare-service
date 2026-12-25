@@ -2,29 +2,6 @@
 import express from "express";
 import dotenv from "dotenv";
 
-// src/kafka/kafkaClient.ts
-import { Kafka, logLevel } from "kafkajs";
-var kafka = new Kafka({
-  clientId: "fare-service",
-  brokers: [process.env.KAFKA_BROKER || "localhost:9092"],
-  connectionTimeout: 1e4,
-  requestTimeout: 3e4,
-  retry: {
-    initialRetryTime: 2e3,
-    retries: 10
-  },
-  logLevel: logLevel.ERROR
-});
-var kafkaClient_default = kafka;
-
-// src/kafka/consumerInIt.ts
-var calculate_fare_consumer = kafkaClient_default.consumer({ groupId: "calculate-fare-group" });
-async function consumerInIt() {
-  await Promise.all([
-    calculate_fare_consumer.connect()
-  ]);
-}
-
 // src/utils/calculateDistance.ts
 import { getPreciseDistance, convertDistance } from "geolib";
 function calculateDistance(locationCoordinates, destinationCoordinates) {
@@ -68,29 +45,6 @@ function calculateFare(locationCoordinates, destinationCoordinates) {
 }
 var calculateFare_default = calculateFare;
 
-// src/kafka/producerInIt.ts
-import { Partitioners } from "kafkajs";
-var producer = kafkaClient_default.producer({
-  createPartitioner: Partitioners.LegacyPartitioner
-});
-async function producerInit() {
-  await producer.connect();
-}
-
-// src/kafka/producers/sendKafkaMessage.ts
-async function sendKafkaMessage(topic, data) {
-  try {
-    await producer.send({
-      topic,
-      messages: [{ value: JSON.stringify(data) }]
-    });
-    console.log(`${topic} sent`);
-  } catch (error) {
-    console.log(`error in sending ${topic}: ${error}`);
-  }
-}
-var sendKafkaMessage_default = sendKafkaMessage;
-
 // src/utils/generateRideId.ts
 async function generateRideId(length) {
   const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklomnopqrstuvwxyz_-@#$&";
@@ -105,16 +59,28 @@ var generateRideId_default = generateRideId;
 
 // src/utils/getCoordinates.ts
 import axios from "axios";
+
+// src/utils/locationNotFoundError.ts
+var LocationNotFoundError = class extends Error {
+  constructor(location) {
+    super(`No coordinates found for location: ${location}`);
+  }
+};
+var locationNotFoundError_default = LocationNotFoundError;
+
+// src/utils/getCoordinates.ts
 async function getCoordinates(location) {
   try {
-    const locationResponse = await axios.get(`https://us1.locationiq.com/v1/search?key=${process.env.LOCATION_IQ_ACCESS_TOKEN}&q=${location}&format=json&`);
+    const locationResponse = await axios.get(`https://us1.locationiq.com/v1/search?key=${process.env.LOCATION_IQ_ACCESS_TOKEN}&q=${encodeURIComponent(location)}&format=json&`, { timeout: 8e3 });
     if (!Array.isArray(locationResponse.data) || locationResponse.data.length === 0) {
-      throw new Error(`No coordinates found for location: ${location}`);
+      throw new locationNotFoundError_default(location);
     }
     const { lat, lon } = locationResponse.data[0];
     const locationCoordinates = { latitude: parseFloat(lat), longitude: parseFloat(lon) };
     return locationCoordinates;
   } catch (error) {
+    if (error instanceof locationNotFoundError_default) throw error;
+    if (axios.isAxiosError(error) && error.response?.status === 404) throw new locationNotFoundError_default(location);
     throw new Error("Error in getCoordinates function: " + error.message);
   }
 }
@@ -129,84 +95,40 @@ async function getRideCoordinates(location, destination) {
     ]);
     return { locationCoordinates, destinationCoordinates };
   } catch (error) {
+    if (error instanceof locationNotFoundError_default) throw error;
     throw new Error("Error in getRideCoordinates function: " + error.message);
   }
 }
 var getRideCoordinates_default = getRideCoordinates;
 
-// src/kafka/handlers/calculateFare.handler.ts
-async function calculateFareHandler({ message }) {
+// src/controllers/calculateFare.controller.ts
+async function handleCalculateFare(req, res) {
   try {
-    const { userId, location, destination } = JSON.parse(message.value.toString());
-    if (!userId) throw new Error("Id not provided!");
-    if (!location || !destination) throw new Error("location or destination not provided!");
+    const { location, destination } = req.body ?? {};
+    if (!location || !destination) {
+      res.status(400).json({
+        message: "location and destination are required!"
+      });
+      return;
+    }
     const { locationCoordinates, destinationCoordinates } = await getRideCoordinates_default(location, destination);
-    console.log("locCoord: ", locationCoordinates);
-    const fare = calculateFare_default(locationCoordinates, destinationCoordinates);
-    console.log(`fare from ${location} to ${destination} is: ${fare}`);
+    const fareDetails = Object.fromEntries(calculateFare_default(locationCoordinates, destinationCoordinates));
     const rideId = await generateRideId_default(30);
-    console.log("generated rideId: " + rideId);
-    const fareToSend = Object.fromEntries(fare);
-    console.log("fare: ", fareToSend);
-    await sendKafkaMessage_default("fare-fetched", { rideId, userId, pickUpLocation: location, destination, locationCoordinates, destinationCoordinates, fareDetails: fareToSend });
+    res.status(200).json({ rideId, locationCoordinates, destinationCoordinates, fareDetails });
   } catch (error) {
-    if (error instanceof Error) {
-      throw new Error("Error in calculate fare handler: " + error.message);
+    if (error instanceof locationNotFoundError_default) {
+      res.status(404).json({
+        message: error.message
+      });
+      return;
     }
-  }
-}
-var calculateFare_handler_default = calculateFareHandler;
-
-// src/kafka/consumers/calculateFare.consumer.ts
-async function calculateFareConsumer() {
-  try {
-    await calculate_fare_consumer.subscribe({ topic: "calculate-fare", fromBeginning: true });
-    await calculate_fare_consumer.run({
-      eachMessage: calculateFare_handler_default
-    });
-  } catch (error) {
-    if (error instanceof Error) {
-      throw new Error("Error in getting calculate-fare request: " + error.message);
-    }
-  }
-}
-var calculateFare_consumer_default = calculateFareConsumer;
-
-// src/kafka/kafkaAdmin.ts
-async function kafkaInIt() {
-  const admin = kafkaClient_default.admin();
-  console.log("Admin connecting...");
-  await admin.connect();
-  console.log("Admin connected...");
-  const topics = ["calculate-fare"];
-  const existingTopics = await admin.listTopics();
-  const topicsToCreate = topics.filter((t) => !existingTopics.includes(t));
-  if (topicsToCreate.length > 0) {
-    await admin.createTopics({
-      topics: topicsToCreate.map((t) => ({ topic: t, numPartitions: 1 }))
+    console.error("error in calculating fare: ", error.message);
+    res.status(502).json({
+      message: "Could not calculate fare!"
     });
   }
-  console.log("Topics created!");
-  await admin.disconnect();
 }
-var kafkaAdmin_default = kafkaInIt;
-
-// src/kafka/index.kafka.ts
-var startKafka = async () => {
-  try {
-    await kafkaAdmin_default();
-    console.log("Consumer initialization...");
-    await consumerInIt();
-    console.log("Consumer initialized...");
-    console.log("Producer initialization...");
-    await producerInit();
-    console.log("Producer initializated");
-    await calculateFare_consumer_default();
-  } catch (error) {
-    console.log("error in initializing kafka: ", error);
-  }
-};
-var index_kafka_default = startKafka;
+var calculateFare_controller_default = handleCalculateFare;
 
 // src/index.ts
 var app = express();
@@ -215,7 +137,7 @@ app.use(express.json());
 app.get("/", (req, res) => {
   res.send("Fare service is running!");
 });
-index_kafka_default();
-app.listen(process.env.PORT, () => {
+app.post("/calculate-fare", calculateFare_controller_default);
+app.listen(Number(process.env.FARE_SERVICE_PORT) || 4004, () => {
   console.log("Fare service is running!");
 });
